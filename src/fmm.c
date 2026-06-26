@@ -2256,6 +2256,12 @@ static void release_mmio(void)
 	}
 }
 
+/**
+ * 初始化进程的虚拟内存视窗
+ * @param NumNodes 节点数量
+ * @return HSAKMT_STATUS_SUCCESS 成功
+ * @return HSAKMT_STATUS_NO_MEMORY 内存不足
+ */
 HSAKMT_STATUS fmm_init_process_apertures(unsigned int NumNodes)
 {
 	uint32_t i;
@@ -2269,6 +2275,7 @@ HSAKMT_STATUS fmm_init_process_apertures(unsigned int NumNodes)
 	uint64_t svm_base = 0, svm_limit = 0;
 	uint32_t svm_alignment = 0;
 
+	//1. 环境变量解析与全局策略注入
 	/* If HSA_DISABLE_CACHE is set to a non-0 value, disable caching */
 	disableCache = getenv("HSA_DISABLE_CACHE");
 	svm.disable_cache = (disableCache && strcmp(disableCache, "0"));
@@ -2309,6 +2316,7 @@ HSAKMT_STATUS fmm_init_process_apertures(unsigned int NumNodes)
 	gpu_mem_count = 0;
 	g_first_gpu_mem = NULL;
 
+	//2. 用户态 gpu_mem 结构体分配与 DRM 节点绑定
 	/* Trade off - NumNodes includes GPU nodes + CPU Node. So in
 	 * systems with CPU node, slightly more memory is allocated than
 	 * necessary
@@ -2395,6 +2403,7 @@ HSAKMT_STATUS fmm_init_process_apertures(unsigned int NumNodes)
 		goto sysfs_parse_failed;
 	}
 
+	//3. 内核态进程地址视窗检索
 	/* GPU Resource management can disable some of the GPU nodes.
 	 * The Kernel driver could be not aware of this.
 	 * Get from Kernel driver information of all the nodes and then filter it.
@@ -2445,6 +2454,7 @@ HSAKMT_STATUS fmm_init_process_apertures(unsigned int NumNodes)
 						linkProps);
 		if (ret != HSAKMT_STATUS_SUCCESS)
 			goto aperture_init_failed;
+		//4. 建立 GPU 间 P2P 对等互联映射拓扑
 		for (j = 0; j < nodeProps.NumIOLinks; j++) {
 			int32_t to_gpu_mem_id =
 				gpu_mem_find_by_node_id(linkProps[j].NodeTo);
@@ -2459,6 +2469,7 @@ HSAKMT_STATUS fmm_init_process_apertures(unsigned int NumNodes)
 				gpu_mem[gpu_mem_id].gpu_id;
 		}
 
+		//5. 局部视窗划分与规范地址（Canonical Address）收敛
 		gpu_mem[gpu_mem_id].lds_aperture.base =
 			PORT_UINT64_TO_VPTR(process_apertures[i].lds_base);
 		gpu_mem[gpu_mem_id].lds_aperture.limit =
@@ -2469,6 +2480,7 @@ HSAKMT_STATUS fmm_init_process_apertures(unsigned int NumNodes)
 		gpu_mem[gpu_mem_id].scratch_aperture.limit =
 			PORT_UINT64_TO_VPTR(process_apertures[i].scratch_limit);
 
+		//6. 激活虚拟内存上下文与配置缓存一致性策略
 		if (IS_CANONICAL_ADDR(process_apertures[i].gpuvm_limit)) {
 			uint64_t vm_alignment = get_vm_alignment(
 				gpu_mem[gpu_mem_id].device_id);
@@ -2549,6 +2561,7 @@ HSAKMT_STATUS fmm_init_process_apertures(unsigned int NumNodes)
 		}
 	}
 
+	//7. CPU 边界确定与分配树建立
 	cpuvm_aperture.align = PAGE_SIZE;
 	cpuvm_aperture.limit = (void *)0x7FFFFFFFFFFF; /* 2^47 - 1 */
 

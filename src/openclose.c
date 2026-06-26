@@ -138,6 +138,11 @@ static HSAKMT_STATUS init_vars_from_env(void)
 	return HSAKMT_STATUS_SUCCESS;
 }
 
+/**
+ * 是 ROCm 用户态核心组件（Thunk 层）与底层内核驱动（KFD）建立通信通道的入口函数。
+ * 它主要负责初始化内核设备文件句柄、处理多进程分身（Fork）安全性、校验内核驱动版本，
+ * 并为后续的拓扑和内存管理铺设基础环境。
+ */
 HSAKMT_STATUS HSAKMTAPI hsaKmtOpenKFD(void)
 {
 	HSAKMT_STATUS result;
@@ -146,13 +151,15 @@ HSAKMT_STATUS HSAKMTAPI hsaKmtOpenKFD(void)
 
 	pthread_mutex_lock(&hsakmt_mutex);
 
+	//1. 多进程 Fork 安全隔离
 	/* If the process has forked, the child process must re-initialize
 	 * it's connection to KFD. Any references tracked by kfd_open_count
 	 * belong to the parent
 	 */
 	if (is_forked_child())
 		clear_after_fork();
-
+	
+	//2. 引用计数机制与单例保护
 	if (kfd_open_count == 0) {
 		static bool atfork_installed = false;
 
@@ -160,6 +167,7 @@ HSAKMT_STATUS HSAKMTAPI hsaKmtOpenKFD(void)
 		if (result != HSAKMT_STATUS_SUCCESS)
 			goto open_failed;
 
+		//3. 打开字符设备文件获取句柄(open("/dev/kfd"))
 		if (kfd_fd < 0) {
 			fd = open(kfd_device_name, O_RDWR | O_CLOEXEC);
 
@@ -171,23 +179,26 @@ HSAKMT_STATUS HSAKMTAPI hsaKmtOpenKFD(void)
 			kfd_fd = fd;
 		}
 
+		//4. 页面大小与内核版本校验
 		init_page_size();
 
 		result = init_kfd_version();
 		if (result != HSAKMT_STATUS_SUCCESS)
 			goto kfd_version_failed;
 
+		//5. 获取节点基数与基础基建初始化
 		result = topology_sysfs_get_system_props(&sys_props);
 		if (result != HSAKMT_STATUS_SUCCESS)
 			goto topology_sysfs_failed;
 
 		kfd_open_count = 1;
-
+		
 		if (init_device_debugging_memory(sys_props.NumNodes) != HSAKMT_STATUS_SUCCESS)
 			pr_warn("Insufficient Memory. Debugging unavailable\n");
 
 		init_counter_props(sys_props.NumNodes);
 
+		//6. 注册多进程事件钩子
 		if (!atfork_installed) {
 			/* Atfork handlers cannot be uninstalled and
 			 * must be installed only once. Otherwise

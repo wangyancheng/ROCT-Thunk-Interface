@@ -878,6 +878,14 @@ static int topology_search_processor_vendor(const char *processor_name)
  * cpuinfo [OUT]: output buffer to hold cpu information
  * num_procs: number of processors the output buffer can hold
  */
+ /**
+  * 通过读取 Linux 的 /proc/cpuinfo 虚拟文件，逐行解析系统的 CPU 信息，
+  * 从而提取出每个逻辑核心的 ID、CPU 厂商、产品型号（Model Name）以及硬件级的 APIC ID。
+  * @cpuinfo: 指向 proc_cpuinfo 结构体数组的指针，用于存储解析后的 CPU 信息。
+  * @num_procs: 指定 cpuinfo 数组的大小，即系统中逻
+  *
+  * @note 开文件 $\rightarrow$ 按架构分流 $\rightarrow$ 逐行硬抠（核心号/厂商/型号/中断ID） $\rightarrow$ 兜底并关文件
+  */
 static HSAKMT_STATUS topology_parse_cpuinfo(struct proc_cpuinfo *cpuinfo,
 					    uint32_t num_procs)
 {
@@ -894,6 +902,7 @@ static HSAKMT_STATUS topology_parse_cpuinfo(struct proc_cpuinfo *cpuinfo,
 		return HSAKMT_STATUS_INVALID_PARAMETER;
 	}
 
+	//1. 打开 /proc/cpuinfo 文件进行读取
 	fd = fopen(proc_cpuinfo_path, "r");
 	if (!fd) {
 		pr_err("Failed to open [%s]. Unable to get CPU information",
@@ -901,6 +910,7 @@ static HSAKMT_STATUS topology_parse_cpuinfo(struct proc_cpuinfo *cpuinfo,
 		return HSAKMT_STATUS_ERROR;
 	}
 
+	//2. 架构分流（PowerPC vs x86/其他）
 #ifdef __PPC64__
 	char *p2;
 
@@ -953,6 +963,7 @@ static HSAKMT_STATUS topology_parse_cpuinfo(struct proc_cpuinfo *cpuinfo,
 	 * where token is our target like vendor_id, model name, apicid ...
 	 * and value is the answer
 	 */
+	//3. 逐行读取 /proc/cpuinfo 文件内容
 	while (fgets(read_buf, sizeof(read_buf), fd)) {
 		/* processor number */
 		if (!strncmp("processor", read_buf, sizeof("processor") - 1)) {
@@ -997,7 +1008,7 @@ static HSAKMT_STATUS topology_parse_cpuinfo(struct proc_cpuinfo *cpuinfo,
 		}
 	}
 #endif
-
+	//4. 如果未能获取到 CPU 厂商信息，则默认设置为 Intel，并打印错误日志
 	if (processor_vendor < 0) {
 		pr_err("Failed to get Processor Vendor. Setting to %s",
 			supported_processor_vendor_name[GENUINE_INTEL]);
@@ -1917,6 +1928,13 @@ try_alt_dir:
 	}
 }
 
+/**
+ * 深入 Linux sysfs 文件系统，全面抓取系统中 CPU、GPU、显存/系统内存、各级缓存以及互联链路（PCIe/xGMI）的底层物理参数，
+ * 并在内存中组装、校验，最终原子化地提交为全局拓扑快照（g_props）。
+ * 该快照将被用于后续的拓扑查询、调度决策和性能优化。
+ * @note 快照保存到g_props
+ * @note 纯脱水版总结：加版本锁->节点身份->查显存与缓存->摸物理连线->补全间接网络->原子提交全局快照。
+ */
 HSAKMT_STATUS topology_take_snapshot(void)
 {
 	uint32_t gen_start, gen_end, i, mem_id, cache_id;
@@ -1934,13 +1952,18 @@ HSAKMT_STATUS topology_take_snapshot(void)
 		pr_err("Fail to allocate memory for CPU info\n");
 		return HSAKMT_STATUS_NO_MEMORY;
 	}
-	topology_parse_cpuinfo(cpuinfo, num_procs);
+	topology_parse_cpuinfo(cpuinfo, num_procs);		// 解析 /proc/cpuinfo，获取 CPU 型号、核心数、缓存等信息
 
 retry:
-	ret = topology_sysfs_get_generation(&gen_start);
+	//1. 设立版本防刷机制
+	/* 实质作用：在读取 sysfs 前后分别抓取驱动的版本计数器（Generation）。
+	 * 如果读取期间硬件发生变动（如热插拔），前后计数器对不上，就会直接掐断重来（goto retry），
+	 * 确保画出来的地图绝无数据撕裂。
+	*/
+	ret = topology_sysfs_get_generation(&gen_start);		// 读取驱动的版本计数器（Generation）
 	if (ret != HSAKMT_STATUS_SUCCESS)
 		goto err;
-	ret = topology_sysfs_get_system_props(&sys_props);
+	ret = topology_sysfs_get_system_props(&sys_props);	// 读取系统拓扑的基本属性（如节点数、总内存等）
 	if (ret != HSAKMT_STATUS_SUCCESS)
 		goto err;
 	if (sys_props.NumNodes > 0) {
@@ -1950,6 +1973,10 @@ retry:
 			goto err;
 		}
 		for (i = 0; i < sys_props.NumNodes; i++) {
+			//2. 扫描节点并识别硬件身份
+			/* 实质作用：遍历系统节点，分清谁是 CPU、谁是 GPU。如果是 CPU 节点，
+			 * 会顺便把 CPU 的具体型号名称（如 AMD EPYC）刮出来填好。
+			 */
 			ret = topology_sysfs_get_node_props(i,
 					&temp_props[i].node,
 					&p2p_links, &num_p2pLinks);
@@ -1962,6 +1989,11 @@ retry:
 				topology_get_cpu_model_name(&temp_props[i].node,
 							cpuinfo, num_procs);
 
+			//3.测绘内存堆与多级缓存
+			/* 实质作用：针对每个节点，深度挖掘其内部的存储架构：
+			 * 	内存：查清该节点挂载了多少堆内存（对你的 MI50 来说就是 HBM2 显存的大小和属性）。
+			 * 缓存：查清 L1/L2/L3 缓存的容量和共享拓扑，这直接决定了后续计算时数据复用的最底层策略。
+			*/
 			if (temp_props[i].node.NumMemoryBanks) {
 				temp_props[i].mem = calloc(temp_props[i].node.NumMemoryBanks * sizeof(HsaMemoryProperties), 1);
 				if (!temp_props[i].mem) {
@@ -2001,6 +2033,10 @@ retry:
 				}
 			}
 
+			// 4. 梳理物理直连通路
+			/* 实质作用：读取系统物理连线，摸清节点间是怎么连的（如 CPU 和 GPU 间的 PCIe 通道，
+			 * 或者 GPU 之间的高速 xGMI 桥梁），把带宽、延迟等连线权重记录下来。
+			*/
 			/* To simplify, allocate maximum needed memory for io_links for each node. This
 			 * removes the need for realloc when indirect and QPI links are added later
 			 */
@@ -2059,6 +2095,10 @@ retry:
 		}
 	}
 
+	// 5. 算法补全间接互联网络
+	/* 实质作用：如果内核驱动由于某些原因没能完整上报直连 P2P 关系，
+	 * 该步骤会通过算法在用户态“脑补”并强行计算出 GPU 与 GPU、GPU 与 CPU 之间的间接路由跳数（Hops），确保拓扑网络没有孤岛。
+	*/
 	if (!p2p_links) {
 		/* All direct IO links are created in the kernel. Here we need to
 		 * connect GPU<->GPU or GPU<->CPU indirect IO links.
@@ -2066,6 +2106,9 @@ retry:
 		topology_create_indirect_gpu_links(&sys_props, temp_props);
 	}
 
+	//6. 原子化覆盖全局缓存快照
+	/* 实质作用：确认整张地图无误后，安全释放旧的地图数据，将全新组装好的结构体数组指针一笔写入全局变量 g_props。
+	*/
 	ret = topology_sysfs_get_generation(&gen_end);
 	if (ret != HSAKMT_STATUS_SUCCESS) {
 		free_properties(temp_props, sys_props.NumNodes);
@@ -2142,7 +2185,12 @@ HSAKMT_STATUS gpuid_to_nodeid(uint32_t gpu_id, uint32_t *node_id)
 	return HSAKMT_STATUS_INVALID_NODE_UNIT;
 
 }
-
+/**
+ * 构建、导出系统硬件拓扑及虚拟内存运行时物理边界的关键接口
+ * 实例化全局拓扑快照，并为当前进程配置异构内存架构的虚拟地址视窗（Apertures）
+ * 以及用户态无内核参与（Kernel Bypass）的任务提交门铃（Doorbell）通道。
+ * @param SystemProperties 系统属性结构体指针，函数会填充该结构体
+ */
 HSAKMT_STATUS HSAKMTAPI hsaKmtAcquireSystemProperties(HsaSystemProperties *SystemProperties)
 {
 	HSAKMT_STATUS err = HSAKMT_STATUS_SUCCESS;
@@ -2154,6 +2202,7 @@ HSAKMT_STATUS HSAKMTAPI hsaKmtAcquireSystemProperties(HsaSystemProperties *Syste
 
 	pthread_mutex_lock(&hsakmt_mutex);
 
+	//1. 全局拓扑快照复用校验
 	/* We already have a valid snapshot. Avoid double initialization that
 	 * would leak memory.
 	 */
@@ -2162,16 +2211,25 @@ HSAKMT_STATUS HSAKMTAPI hsaKmtAcquireSystemProperties(HsaSystemProperties *Syste
 		goto out;
 	}
 
+	//2. 物理拓扑结构捕获与落地
 	err = topology_take_snapshot();
 	if (err != HSAKMT_STATUS_SUCCESS)
 		goto out;
 
 	assert(g_system);
 
+	//3.FMM 内存管理层进程虚拟地址空间划分
+	/* 实质作用：针对查明的所有节点，在 Flat Memory Manager (FMM) 中为当前进程圈地。
+	 * 划分出本地显存、LDS（局部数据共享）、Scratch（暂存区）以及 SVM（统一内存）的虚拟地址空间边界。
+	*/
 	err = fmm_init_process_apertures(g_system->NumNodes);
 	if (err != HSAKMT_STATUS_SUCCESS)
 		goto init_process_apertures_failed;
 
+	//4. 用户态控制流门铃映射
+	/* 为每个计算节点建立 Doorbell（门铃）内存页面映射。未来你的应用层往 AQL 硬件队列丢入计算任务后，
+	 * 直接往这个映射好的内存地址“敲一下”（写一个硬件信号），就能不经过内核，直接硬件级触发 GPU 开始物理轰鸣
+	 */
 	err = init_process_doorbells(g_system->NumNodes);
 	if (err != HSAKMT_STATUS_SUCCESS)
 		goto init_doorbells_failed;
@@ -2203,16 +2261,33 @@ HSAKMT_STATUS HSAKMTAPI hsaKmtReleaseSystemProperties(void)
 	return HSAKMT_STATUS_SUCCESS;
 }
 
+/**
+ * 获取指定硬件节点（CPU 或 GPU）的基本属性信息。
+ * 
+ *
+ * @param NodeId 节点 ID
+ * @param NodeProperties 节点属性结构体指针，函数会填充该
+ */
 HSAKMT_STATUS topology_get_node_props(HSAuint32 NodeId,
 				      HsaNodeProperties *NodeProperties)
 {
 	if (!g_system || !g_props || NodeId >= g_system->NumNodes)
 		return HSAKMT_STATUS_ERROR;
 
-	*NodeProperties = g_props[NodeId].node;
+	*NodeProperties = g_props[NodeId].node;		
 	return HSAKMT_STATUS_SUCCESS;
 }
 
+/**
+ * 获取指定硬件节点（CPU 或 GPU）的详细属性，并根据它是独显还是集显，动态计算并修正该节点合法的内存银行（Memory Banks）数量。
+ *
+ * @param NodeId 节点 ID
+ * @param NodeProperties 节点属性结构体指针，函数会填充该结构体
+ * @return HSAKMT_STATUS_SUCCESS 成功
+ * @return HSAKMT_STATUS_INVALID_PARAMETER NodeProperties 为 NULL
+ * @return HSAKMT_STATUS_INVALID_NODE_UNIT NodeId 无效
+ * @return HSAKMT_STATUS_ERROR 其他错误
+ */
 HSAKMT_STATUS HSAKMTAPI hsaKmtGetNodeProperties(HSAuint32 NodeId,
 						HsaNodeProperties *NodeProperties)
 {
@@ -2225,19 +2300,22 @@ HSAKMT_STATUS HSAKMTAPI hsaKmtGetNodeProperties(HSAuint32 NodeId,
 	CHECK_KFD_OPEN();
 	pthread_mutex_lock(&hsakmt_mutex);
 
+	//1. 验证节点 ID 是否有效，并获取对应的 GPU ID（如果是 GPU 节点）
 	err = validate_nodeid(NodeId, &gpu_id);
 	if (err != HSAKMT_STATUS_SUCCESS)
 		goto out;
 
+	//2. 获取节点的基本属性信息，并填充到 NodeProperties 结构体中
 	err = topology_get_node_props(NodeId, NodeProperties);
 	if (err != HSAKMT_STATUS_SUCCESS)
 		goto out;
+	//3. 根据 GPU 类型（独显或集显）动态计算并修正节点的内存银行数量
 	/* For CPU only node don't add any additional GPU memory banks. */
 	if (gpu_id) {
 		uint64_t base, limit;
-		if (is_dgpu)
+		if (is_dgpu)	// 如果是独显，则增加独显内存堆的数量
 			NodeProperties->NumMemoryBanks += NUM_OF_DGPU_HEAPS;
-		else
+		else			// 如果是集显，则增加集显内存堆的数量
 			NodeProperties->NumMemoryBanks += NUM_OF_IGPU_HEAPS;
 		if (fmm_get_aperture_base_and_limit(FMM_MMIO, gpu_id, &base,
 				&limit) == HSAKMT_STATUS_SUCCESS)
